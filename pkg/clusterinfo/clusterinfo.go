@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/prometheus-community/elasticsearch_exporter/pkg/cache"
 )
 
 const (
@@ -38,7 +40,6 @@ var (
 	ErrConsumerAlreadyRegistered = errors.New("consumer already registered")
 	// ErrInitialCallTimeout is returned if the initial clusterinfo call timed out
 	ErrInitialCallTimeout = errors.New("initial cluster info call timed out")
-	initialTimeout        = 10 * time.Second
 )
 
 type consumer interface {
@@ -51,12 +52,14 @@ type consumer interface {
 // Retriever periodically gets the cluster info from the / endpoint and
 // sends it to all registered consumer channels
 type Retriever struct {
-	consumerChannels      map[string]*chan *Response
-	logger                *slog.Logger
-	client                *http.Client
-	url                   *url.URL
-	interval              time.Duration
-	sync                  chan struct{}
+	consumerChannels map[string]*chan *Response
+	logger           *slog.Logger
+	client           *http.Client
+	url              *url.URL
+
+	fetcher *cache.Fetcher[*Response]
+
+	// Cluster-info specific metrics (kept for backward compatibility)
 	versionMetric         *prometheus.GaugeVec
 	up                    *prometheus.GaugeVec
 	lastUpstreamSuccessTs *prometheus.GaugeVec
@@ -65,13 +68,11 @@ type Retriever struct {
 
 // New creates a new Retriever
 func New(logger *slog.Logger, client *http.Client, u *url.URL, interval time.Duration) *Retriever {
-	return &Retriever{
+	r := &Retriever{
 		consumerChannels: make(map[string]*chan *Response),
 		logger:           logger,
 		client:           client,
 		url:              u,
-		interval:         interval,
-		sync:             make(chan struct{}, 1),
 		versionMetric: prometheus.NewGaugeVec(
 			prometheus.GaugeOpts{
 				Name: prometheus.BuildFQName(namespace, subsystem, "version_info"),
@@ -108,6 +109,23 @@ func New(logger *slog.Logger, client *http.Client, u *url.URL, interval time.Dur
 			[]string{"url"},
 		),
 	}
+
+	// Create fetcher without built-in metrics (we use our own for backward compatibility)
+	r.fetcher = cache.NewFetcherWithoutMetrics(logger, "clusterinfo", interval, func(ctx context.Context) (*Response, error) {
+		return r.fetchAndDecodeClusterInfo()
+	})
+
+	// Set callbacks to update metrics and notify consumers
+	r.fetcher.SetOnSuccess(func(res *Response) {
+		r.updateMetrics(res)
+		r.notifyConsumers(res)
+	})
+
+	r.fetcher.SetOnError(func(err error) {
+		r.updateMetrics(nil)
+	})
+
+	return r
 }
 
 // Describe implements the prometheus.Collector interface
@@ -129,15 +147,15 @@ func (r *Retriever) Collect(ch chan<- prometheus.Metric) {
 func (r *Retriever) updateMetrics(res *Response) {
 	u := *r.url
 	u.User = nil
-	url := u.String()
+	urlStr := u.String()
 	r.logger.Debug("updating cluster info metrics")
 	// scrape failed, response is nil
 	if res == nil {
-		r.up.WithLabelValues(url).Set(0.0)
-		r.lastUpstreamErrorTs.WithLabelValues(url).Set(float64(time.Now().Unix()))
+		r.up.WithLabelValues(urlStr).Set(0.0)
+		r.lastUpstreamErrorTs.WithLabelValues(urlStr).Set(float64(time.Now().Unix()))
 		return
 	}
-	r.up.WithLabelValues(url).Set(1.0)
+	r.up.WithLabelValues(urlStr).Set(1.0)
 	r.versionMetric.WithLabelValues(
 		res.ClusterName,
 		res.ClusterUUID,
@@ -146,12 +164,24 @@ func (r *Retriever) updateMetrics(res *Response) {
 		res.Version.Number.String(),
 		res.Version.LuceneVersion.String(),
 	).Set(1.0)
-	r.lastUpstreamSuccessTs.WithLabelValues(url).Set(float64(time.Now().Unix()))
+	r.lastUpstreamSuccessTs.WithLabelValues(urlStr).Set(float64(time.Now().Unix()))
+}
+
+func (r *Retriever) notifyConsumers(res *Response) {
+	r.logger.Info("providing consumers with updated cluster info label")
+	for name, consumerCh := range r.consumerChannels {
+		r.logger.Debug(
+			"sending update",
+			"consumer", name,
+			"res", fmt.Sprintf("%+v", res),
+		)
+		*consumerCh <- res
+	}
 }
 
 // Update triggers an external cluster info label update
 func (r *Retriever) Update() {
-	r.sync <- struct{}{}
+	r.fetcher.Update()
 }
 
 // RegisterConsumer registers a consumer for cluster info updates
@@ -167,86 +197,11 @@ func (r *Retriever) RegisterConsumer(c consumer) error {
 // The update loop is terminated upon ctx cancellation. The call blocks until the first
 // call to the cluster info endpoint was successful
 func (r *Retriever) Run(ctx context.Context) error {
-	startupComplete := make(chan struct{})
-	// start update routine
-	go func(ctx context.Context) {
-		for {
-			select {
-			case <-ctx.Done():
-				r.logger.Info(
-					"context cancelled, exiting cluster info update loop",
-					"err", ctx.Err(),
-				)
-				return
-			case <-r.sync:
-				r.logger.Info("providing consumers with updated cluster info label")
-				res, err := r.fetchAndDecodeClusterInfo()
-				if err != nil {
-					r.logger.Error(
-						"failed to retrieve cluster info from ES",
-						"err", err,
-					)
-					r.updateMetrics(nil)
-					continue
-				}
-				r.updateMetrics(res)
-				for name, consumerCh := range r.consumerChannels {
-					r.logger.Debug(
-						"sending update",
-						"consumer", name,
-						"res", fmt.Sprintf("%+v", res),
-					)
-					*consumerCh <- res
-				}
-				// close startupComplete if not already closed
-				select {
-				case <-startupComplete:
-				default:
-					close(startupComplete)
-				}
-			}
-		}
-	}(ctx)
-	// trigger initial cluster info call
-	r.logger.Info("triggering initial cluster info call")
-	r.sync <- struct{}{}
-
-	// start a ticker routine
-	go func(ctx context.Context) {
-		if r.interval <= 0 {
-			r.logger.Info("no periodic cluster info label update requested")
-			return
-		}
-		ticker := time.NewTicker(r.interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				r.logger.Info(
-					"context cancelled, exiting cluster info trigger loop",
-					"err", ctx.Err(),
-				)
-				return
-			case <-ticker.C:
-				r.logger.Debug("triggering periodic update")
-				r.sync <- struct{}{}
-			}
-		}
-	}(ctx)
-
-	// block until the first retrieval was successful
-	select {
-	case <-startupComplete:
-		// first sync has been successful
-		r.logger.Debug("initial clusterinfo sync succeeded")
-		return nil
-	case <-time.After(initialTimeout):
-		// initial call timed out
+	err := r.fetcher.Run(ctx)
+	if errors.Is(err, cache.ErrInitialFetchTimeout) {
 		return ErrInitialCallTimeout
-	case <-ctx.Done():
-		// context cancelled
-		return nil
 	}
+	return err
 }
 
 func (r *Retriever) fetchAndDecodeClusterInfo() (*Response, error) {

@@ -22,9 +22,11 @@ import (
 	"path"
 	"sort"
 	"strconv"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/prometheus-community/elasticsearch_exporter/pkg/cache"
 	"github.com/prometheus-community/elasticsearch_exporter/pkg/clusterinfo"
 )
 
@@ -446,10 +448,15 @@ type Indices struct {
 	aliases         bool
 	clusterInfoCh   chan *clusterinfo.Response
 	lastClusterInfo *clusterinfo.Response
+
+	// Cached fetcher for async data collection
+	fetcher *cache.Fetcher[indexStatsResponse]
 }
 
 // NewIndices defines Indices Prometheus metrics
-func NewIndices(logger *slog.Logger, client *http.Client, url *url.URL, shards bool, includeAliases bool) *Indices {
+// If cacheInterval > 0, indices data will be fetched asynchronously in the background
+// and cached. Otherwise, data is fetched synchronously on each scrape.
+func NewIndices(logger *slog.Logger, client *http.Client, url *url.URL, shards bool, includeAliases bool, cacheInterval time.Duration) *Indices {
 	indices := &Indices{
 		logger:        logger,
 		client:        client,
@@ -461,6 +468,11 @@ func NewIndices(logger *slog.Logger, client *http.Client, url *url.URL, shards b
 			ClusterName: "unknown_cluster",
 		},
 	}
+
+	// Create cached fetcher
+	indices.fetcher = cache.NewFetcher(logger, "indices", cacheInterval, func(ctx context.Context) (indexStatsResponse, error) {
+		return indices.fetchAndDecodeIndexStats(ctx)
+	})
 
 	// start go routine to fetch clusterinfo updates and save them to lastClusterinfo
 	go func() {
@@ -474,6 +486,12 @@ func NewIndices(logger *slog.Logger, client *http.Client, url *url.URL, shards b
 		logger.Debug("exiting cluster info receive loop")
 	}()
 	return indices
+}
+
+// Run starts the background data fetching loop if caching is enabled.
+// This should be called before registering the collector with Prometheus.
+func (i *Indices) Run(ctx context.Context) error {
+	return i.fetcher.Run(ctx)
 }
 
 // ClusterLabelUpdates returns a pointer to a channel to receive cluster info updates. It implements the
@@ -569,6 +587,11 @@ func (i *Indices) Describe(ch chan<- *prometheus.Desc) {
 	ch <- indicesShardDocs
 	ch <- indicesShardDocsDeleted
 	ch <- indicesShardStoreSizeBytes
+
+	// Describe cache metrics if caching is enabled
+	if i.fetcher.IsCachingEnabled() {
+		i.fetcher.Describe(ch)
+	}
 }
 
 func (i *Indices) fetchAndDecodeIndexStats(ctx context.Context) (indexStatsResponse, error) {
@@ -648,14 +671,22 @@ func (i *Indices) getClusterName() string {
 
 // Collect gets Indices metric values
 func (i *Indices) Collect(ch chan<- prometheus.Metric) {
-	// indices
-	ctx := context.TODO()
-	indexStatsResp, err := i.fetchAndDecodeIndexStats(ctx)
+	// Collect cache metrics if caching is enabled
+	if i.fetcher.IsCachingEnabled() {
+		i.fetcher.Collect(ch)
+	}
+
+	// Get data (from cache if enabled, otherwise fetch synchronously)
+	indexStatsResp, ok, err := i.fetcher.Get(context.Background())
 	if err != nil {
 		i.logger.Warn(
 			"failed to fetch and decode index stats",
 			"err", err,
 		)
+		return
+	}
+	if !ok {
+		i.logger.Debug("no cached indices data available yet")
 		return
 	}
 

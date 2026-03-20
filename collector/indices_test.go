@@ -2161,7 +2161,7 @@ func TestIndices(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			c := NewIndices(promslog.NewNopLogger(), http.DefaultClient, u, false, true)
+			c := NewIndices(promslog.NewNopLogger(), http.DefaultClient, u, false, true, 0)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -70,7 +70,7 @@ func TestShards(t *testing.T) {
 				t.Fatalf("Failed to parse URL: %s", err)
 			}
 
-			s := NewShards(promslog.NewNopLogger(), http.DefaultClient, u)
+			s := NewShards(promslog.NewNopLogger(), http.DefaultClient, u, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
