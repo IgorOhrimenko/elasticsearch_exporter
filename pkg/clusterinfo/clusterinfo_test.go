@@ -188,8 +188,8 @@ func TestRetriever_Run(t *testing.T) {
 		t.Fatalf("internal test error: %s", err)
 	}
 
-	// setup cluster info retriever
-	retriever := New(promslog.New(&promslog.Config{Writer: os.Stdout}), mockES.Client(), u, 0)
+	// setup cluster info retriever (interval must be > 0 for background fetching)
+	retriever := New(promslog.New(&promslog.Config{Writer: os.Stdout}), mockES.Client(), u, 1*time.Second)
 
 	// setup mock consumer
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

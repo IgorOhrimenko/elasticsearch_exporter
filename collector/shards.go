@@ -14,15 +14,18 @@
 package collector
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"path"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/prometheus-community/elasticsearch_exporter/pkg/cache"
 	"github.com/prometheus-community/elasticsearch_exporter/pkg/clusterinfo"
 )
 
@@ -44,6 +47,9 @@ type Shards struct {
 
 	nodeShardMetrics  []*nodeShardMetric
 	jsonParseFailures prometheus.Counter
+
+	// Cached fetcher for async data collection
+	fetcher *cache.Fetcher[[]ShardResponse]
 }
 
 // ClusterLabelUpdates returns a pointer to a channel to receive cluster info updates. It implements the
@@ -88,7 +94,9 @@ func fetchClusterNameOnce(s *Shards) string {
 }
 
 // NewShards defines Shards Prometheus metrics
-func NewShards(logger *slog.Logger, client *http.Client, url *url.URL) *Shards {
+// If cacheInterval > 0, shards data will be fetched asynchronously in the background
+// and cached. Otherwise, data is fetched synchronously on each scrape.
+func NewShards(logger *slog.Logger, client *http.Client, url *url.URL, cacheInterval time.Duration) *Shards {
 	var shardPtr *Shards
 	nodeLabels := labels{
 		keys: func(...string) []string {
@@ -138,6 +146,13 @@ func NewShards(logger *slog.Logger, client *http.Client, url *url.URL) *Shards {
 		}),
 	}
 
+	shardPtr = shards
+
+	// Create cached fetcher
+	shards.fetcher = cache.NewFetcher(logger, "shards", cacheInterval, func(ctx context.Context) ([]ShardResponse, error) {
+		return shards.fetchAndDecodeShards()
+	})
+
 	// start go routine to fetch clusterinfo updates and save them to lastClusterinfo
 	go func() {
 		logger.Debug("starting cluster info receive loop")
@@ -150,8 +165,13 @@ func NewShards(logger *slog.Logger, client *http.Client, url *url.URL) *Shards {
 		logger.Debug("exiting cluster info receive loop")
 	}()
 
-	shardPtr = shards
 	return shards
+}
+
+// Run starts the background data fetching loop if caching is enabled.
+// This should be called before registering the collector with Prometheus.
+func (s *Shards) Run(ctx context.Context) error {
+	return s.fetcher.Run(ctx)
 }
 
 // Describe Shards
@@ -160,6 +180,11 @@ func (s *Shards) Describe(ch chan<- *prometheus.Desc) {
 
 	for _, metric := range s.nodeShardMetrics {
 		ch <- metric.Desc
+	}
+
+	// Describe cache metrics if caching is enabled
+	if s.fetcher.IsCachingEnabled() {
+		s.fetcher.Describe(ch)
 	}
 }
 
@@ -210,12 +235,22 @@ func (s *Shards) Collect(ch chan<- prometheus.Metric) {
 		ch <- s.jsonParseFailures
 	}()
 
-	sr, err := s.fetchAndDecodeShards()
+	// Collect cache metrics if caching is enabled
+	if s.fetcher.IsCachingEnabled() {
+		s.fetcher.Collect(ch)
+	}
+
+	// Get data (from cache if enabled, otherwise fetch synchronously)
+	sr, ok, err := s.fetcher.Get(context.Background())
 	if err != nil {
 		s.logger.Warn(
 			"failed to fetch and decode node shards stats",
 			"err", err,
 		)
+		return
+	}
+	if !ok {
+		s.logger.Debug("no cached shards data available yet")
 		return
 	}
 

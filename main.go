@@ -89,6 +89,12 @@ func main() {
 		esClusterInfoInterval = kingpin.Flag("es.clusterinfo.interval",
 			"Cluster info update interval for the cluster label").
 			Default("5m").Duration()
+		esShardsInterval = kingpin.Flag("es.shards.interval",
+			"Shards stats update interval. Set to 0 to disable caching and fetch on every scrape.").
+			Default("0").Duration()
+		esIndicesInterval = kingpin.Flag("es.indices.interval",
+			"Indices stats update interval. Set to 0 to disable caching and fetch on every scrape.").
+			Default("0").Duration()
 		esCA = kingpin.Flag("es.ca",
 			"Path to PEM file that contains trusted Certificate Authorities for the Elasticsearch connection.").
 			Default("").String()
@@ -218,9 +224,9 @@ func main() {
 		prometheus.MustRegister(collector.NewNodes(logger, httpClient, esURL, *esAllNodes, *esNode))
 
 		if *esExportIndices || *esExportShards {
-			sC := collector.NewShards(logger, httpClient, esURL)
+			sC := collector.NewShards(logger, httpClient, esURL, *esShardsInterval)
 			prometheus.MustRegister(sC)
-			iC := collector.NewIndices(logger, httpClient, esURL, *esExportShards, *esExportIndexAliases)
+			iC := collector.NewIndices(logger, httpClient, esURL, *esExportShards, *esExportIndexAliases, *esIndicesInterval)
 			prometheus.MustRegister(iC)
 			if registerErr := clusterInfoRetriever.RegisterConsumer(iC); registerErr != nil {
 				logger.Error("failed to register indices collector in cluster info")
@@ -229,6 +235,22 @@ func main() {
 			if registerErr := clusterInfoRetriever.RegisterConsumer(sC); registerErr != nil {
 				logger.Error("failed to register shards collector in cluster info")
 				os.Exit(1)
+			}
+
+			// Start cached fetchers if caching is enabled
+			if *esShardsInterval > 0 {
+				if runErr := sC.Run(ctx); runErr != nil {
+					logger.Warn("shards cache initial fetch timed out, continuing anyway", "err", runErr)
+				} else {
+					logger.Info("started shards cache", "interval", (*esShardsInterval).String())
+				}
+			}
+			if *esIndicesInterval > 0 {
+				if runErr := iC.Run(ctx); runErr != nil {
+					logger.Warn("indices cache initial fetch timed out, continuing anyway", "err", runErr)
+				} else {
+					logger.Info("started indices cache", "interval", (*esIndicesInterval).String())
+				}
 			}
 		}
 
@@ -391,8 +413,9 @@ func main() {
 		reg.MustRegister(collector.NewClusterHealth(logger, probeClient, targetURL))
 		reg.MustRegister(collector.NewNodes(logger, probeClient, targetURL, *esAllNodes, *esNode))
 		if *esExportIndices || *esExportShards {
-			shardsC := collector.NewShards(logger, probeClient, targetURL)
-			indicesC := collector.NewIndices(logger, probeClient, targetURL, *esExportShards, *esExportIndexAliases)
+			// For probe mode, always use synchronous fetching (no caching)
+			shardsC := collector.NewShards(logger, probeClient, targetURL, 0)
+			indicesC := collector.NewIndices(logger, probeClient, targetURL, *esExportShards, *esExportIndexAliases, 0)
 			reg.MustRegister(shardsC)
 			reg.MustRegister(indicesC)
 		}
